@@ -331,6 +331,31 @@ CFArrayRef getAllInputMethods(void) {
     return TISCreateInputSourceList((__bridge CFDictionaryRef)properties, false);
 }
 
+// Selects an input source (keyboard layout or input method) by its source id, resolving a
+// fresh TISInputSourceRef with TISCreateInputSourceList before calling TISSelectInputSource.
+// On macOS Tahoe (26) TISSelectInputSource rejects the input-method source objects returned
+// by a type-filtered enumeration (getAllInputMethods), but still accepts the equivalent source
+// resolved by its id, so this is used both by hs.keycodes.currentSourceID and as the setMethod
+// fallback. See https://github.com/Hammerspoon/hammerspoon/issues/3825
+static BOOL selectInputSourceByID(NSString *sourceID) {
+    if (!sourceID) {
+        return NO;
+    }
+    BOOL found = NO;
+    NSDictionary *prop = @{
+                           (__bridge NSString *)kTISPropertyInputSourceID : sourceID,
+                           (__bridge NSString *)kTISPropertyInputSourceIsSelectCapable: @true
+                           };
+    CFArrayRef sources = TISCreateInputSourceList((__bridge CFDictionaryRef)prop, false);
+    if (sources) {
+        if (CFArrayGetCount(sources) > 0) {
+            found = (TISSelectInputSource((TISInputSourceRef)CFArrayGetValueAtIndex(sources, 0)) == noErr);
+        }
+        CFRelease(sources);
+    }
+    return found;
+}
+
 /// hs.keycodes.currentSourceID([sourceID]) -> string | boolean
 /// Function
 /// Get or set the source id for the keyboard input source
@@ -349,20 +374,8 @@ static int keycodes_sourceID(lua_State* L) {
         [skin pushNSObject:(__bridge id)TISGetInputSourceProperty(layout, kTISPropertyInputSourceID)] ;
         CFRelease(layout);
     } else {
-        BOOL found = NO ;
-        NSString     *sourceID = [skin toNSObjectAtIndex:1] ;
-        NSDictionary *prop     = @{
-                                   (__bridge NSString *)kTISPropertyInputSourceID : sourceID,
-                                   (__bridge NSString *)kTISPropertyInputSourceIsSelectCapable: @true
-                                   } ;
-        CFArrayRef   sources   = TISCreateInputSourceList((__bridge CFDictionaryRef)prop, false);
-        if (sources) {
-            if (CFArrayGetCount(sources) > 0) {
-                found = (TISSelectInputSource((TISInputSourceRef)CFArrayGetValueAtIndex(sources, 0)) == noErr) ;
-            }
-            CFRelease(sources) ;
-        }
-        lua_pushboolean(L, found) ;
+        NSString *sourceID = [skin toNSObjectAtIndex:1] ;
+        lua_pushboolean(L, selectInputSourceByID(sourceID)) ;
     }
     return 1;
 }
@@ -540,6 +553,9 @@ static int keycodes_setLayout(lua_State* L) {
 ///
 /// Returns:
 ///  * A boolean, true if the method was successfully changed, otherwise false
+///
+/// Notes:
+///  * On macOS Tahoe (26) and later, `TISSelectInputSource` no longer accepts the input method source object obtained by enumerating input methods, so this function falls back to re-resolving the method by its source id (as `hs.keycodes.currentSourceID` does) and selecting that instead.
 static int keycodes_setMethod(lua_State* L) {
     LuaSkin *skin = [LuaSkin sharedWithState:L];
     [skin checkArgs:LS_TSTRING, LS_TBREAK];
@@ -552,8 +568,17 @@ static int keycodes_setMethod(lua_State* L) {
             TISInputSourceRef layout = (TISInputSourceRef)(CFArrayGetValueAtIndex(layoutRefs, i));
             NSString *layoutName = getLayoutName(layout);
 
-            if ([layoutName isEqualToString:desiredLayout] && TISSelectInputSource(layout) == noErr) {
-                found = YES;
+            if ([layoutName isEqualToString:desiredLayout]) {
+                // Select the enumerated source directly. On macOS Tahoe (26) this fails for
+                // input methods (e.g. Pinyin), so fall back to re-resolving the method by its
+                // source id and selecting that, which still works. See issue #3825.
+                if (TISSelectInputSource(layout) == noErr) {
+                    found = YES;
+                } else {
+                    NSString *sourceID = (__bridge NSString *)TISGetInputSourceProperty(layout, kTISPropertyInputSourceID);
+                    found = selectInputSourceByID(sourceID);
+                }
+                break;
             }
         }
 
